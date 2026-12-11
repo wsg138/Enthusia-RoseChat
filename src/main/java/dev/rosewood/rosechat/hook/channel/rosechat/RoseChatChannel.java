@@ -45,6 +45,7 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
     protected boolean keepFormatOverBungee;
     protected List<String> worlds;
     protected List<String> servers;
+    private boolean shadowUnconditionalAudience;
 
     public RoseChatChannel(ChannelProvider provider) {
         super(provider);
@@ -62,6 +63,7 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
         this.keepFormatOverBungee = config.contains("keep-format") && config.getBoolean("keep-format");
         this.worlds = config.contains("worlds") ? config.getStringList("worlds") : new ArrayList<>();
         this.servers = config.contains("servers") ? config.getStringList("servers") : new ArrayList<>();
+        this.shadowUnconditionalAudience = !config.contains("join-conditions") && !config.contains("receive-conditions");
     }
 
      // Auto Join Functions
@@ -99,7 +101,14 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
         return this.worlds.contains(from.getName());
     }
 
-     // Recipient Functions
+     /** Only the ordinary unrestricted server-wide channel is eligible for shadow observation. */
+    public final boolean isShadowPublicChannel() {
+        return this.getClass() == RoseChatChannel.class && this.visibleAnywhere && this.joinable
+                && this.radius == -1 && this.worlds.isEmpty() && this.shadowUnconditionalAudience
+                && !this.hasAudienceConditions();
+    }
+
+    // Recipient Functions
 
     /**
      * Retrieves a list of players who should receive messages when visible-anywhere is enabled.
@@ -209,9 +218,7 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
 
         // This message is likely sent from discord to minecraft.
         if (options.wrapper() != null) {
-            if (!this.passesStaffPreflight(options, options.wrapper()))
-                return;
-            this.send(options, options.wrapper(), MessageDirection.DISCORD_TO_MINECRAFT, new MessageRules());
+            this.sendDiscordAfterPreflight(options);
             return;
         }
 
@@ -555,10 +562,28 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
         if (preParseEvent.isCancelled())
             return;
 
+        // Offline Vault lookups can require a database round trip. Use the same
+        // parsing pool as player recipients while keeping console events on the server thread.
+        if (direction == MessageDirection.DISCORD_TO_MINECRAFT && message.getSender().isOffline()) {
+            RoseChat plugin = RoseChat.getInstance();
+            RoseChat.MESSAGE_THREAD_POOL.execute(() -> {
+                MessageContents components = message.parseMessageFromDiscord(console, format, discordId);
+                if (plugin.isEnabled()) {
+                    Bukkit.getScheduler().runTask(plugin,
+                            () -> this.finishConsoleMessage(message, console, direction, components));
+                }
+            });
+            return;
+        }
+
         MessageContents components = direction == MessageDirection.PLAYER_TO_SERVER ?
                 message.parse(console, format) :
                 message.parseMessageFromDiscord(console, format, discordId);
+        this.finishConsoleMessage(message, console, direction, components);
+    }
 
+    private void finishConsoleMessage(RoseMessage message, RosePlayer console, MessageDirection direction,
+                                      MessageContents components) {
         PostParseMessageEvent postParseEvent = new PostParseMessageEvent(message, console, direction, components);
         Bukkit.getPluginManager().callEvent(postParseEvent);
         if (postParseEvent.isCancelled())
@@ -697,6 +722,10 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
                         .allowChannelDispatch(message, this.getId(), direction))
             return;
 
+        if (direction == MessageDirection.PLAYER_TO_SERVER && options.playerChatOrigin()) {
+            RoseChat.getInstance().observePlayerChat(this, options, message);
+        }
+
         // Use the format provided in the options if found, or use the "chat" format in the channel settings.
         String format = options.format() != null ? options.format() : this.getSettings().getFormats().get("chat");
 
@@ -719,6 +748,29 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
         } else {
             this.sendToChannelMembers(message, direction, format, options.discordId());
         }
+    }
+
+    private void sendDiscordAfterPreflight(ChannelMessageOptions options) {
+        RoseChat plugin = RoseChat.getInstance();
+        RoseMessage message = options.wrapper();
+        var staff = plugin.getStaffService();
+        if (options.bypassStaffBridge() || staff == null) {
+            this.send(options, message, MessageDirection.DISCORD_TO_MINECRAFT, new MessageRules());
+            return;
+        }
+        String input = message.getPlayerInput() == null ? options.message() : message.getPlayerInput();
+        long revision = staff.moderationRevision();
+        staff.allowDiscordPreflight(message.getSender(), this.getId(), input).thenAccept(allowed -> {
+            if (!allowed || !plugin.isEnabled())
+                return;
+            // Recipient enumeration and console events belong to the server thread.
+            // Per-recipient parsing retains its existing internal worker dispatch.
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                if (plugin.isEnabled() && plugin.getStaffService() == staff
+                        && staff.moderationRevision() == revision)
+                    this.send(options, message, MessageDirection.DISCORD_TO_MINECRAFT, new MessageRules());
+            });
+        });
     }
 
     private boolean passesStaffPreflight(ChannelMessageOptions options, RoseMessage message) {
