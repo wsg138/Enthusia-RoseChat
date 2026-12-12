@@ -481,7 +481,9 @@ public final class CentralModerationEngine {
                     decision.failOpen() ? "CENTRAL_DEGRADED_ALLOW" : "CENTRAL_ALLOW",
                     decision.semanticLabel(), decision.confidence(), decision.reasonCodes(), latencyMs);
             publishIfPending(pending, gen);
-            applyRelatedMessages(decision.relatedMessages());
+            if (!decision.failOpen()) {
+                applyRelatedMessages(decision.relatedMessages());
+            }
             return;
         }
         enforceBlock(pending, gen, decision, latencyMs);
