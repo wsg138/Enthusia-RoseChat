@@ -30,6 +30,9 @@ import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Lifecycle tests for {@link CentralModerationEngine} with deterministic
@@ -349,6 +352,60 @@ class CentralModerationEngineTest {
         assertEquals(0, metrics.snapshot().centralBlocked());
         assertTrue(actions.blockedNotices.isEmpty());
         assertTrue(actions.audits.stream().anyMatch(a -> "CENTRAL_DEGRADED_ALLOW".equals(a.outcome())));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "BLOCK, INGESTED, true, false",
+            "ALLOW, FAIL_OPEN, false, false",
+            "BLOCK, FAIL_OPEN, true, true",
+            "ALLOW, FAIL_OPEN, true, true"
+    })
+    void lateFailOpenCannotRetractPublishedMessage(
+            CentralModerationDecision.MessageAction action, String status, boolean degraded, boolean replay
+    ) throws Exception {
+        CompletableFuture<CentralModerationDecision> response = new CompletableFuture<>();
+        transport.behavior = request -> response;
+        PendingMessage message = pending();
+        engine.submit(message);
+        await(() -> actions.published.size() == 1, "hold expired before central reply");
+        engine.notePublished(message.externalMessageId, UUID.randomUUID());
+
+        List<RelatedMessageRef> aliases = List.of(
+                new RelatedMessageRef("minecraft", "global", "global", message.externalMessageId),
+                new RelatedMessageRef("discord", "fixture", "fixture", "fictional-mirror"));
+        CentralModerationDecision decision = new CentralModerationDecision(
+                action, status, degraded, "AMBIGUOUS_REVIEW", null, "NONE", "NONE", "NONE",
+                List.of(), aliases, "policy-v1", "m1", "classifier_error", replay);
+        // Complete on the single transport executor, after the engine has attached its callback.
+        CompletableFuture.runAsync(() -> response.complete(decision), networkExecutor).get(5, TimeUnit.SECONDS);
+
+        assertEquals(List.of(message), actions.published);
+        assertTrue(actions.deleted.isEmpty(), "fail-open aliases are not deletion instructions");
+        assertTrue(actions.blockedNotices.isEmpty());
+        assertTrue(actions.removedNotices.isEmpty());
+        assertEquals(0, metrics.snapshot().centralBlocked());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void onlyHealthyAllowAppliesRelatedCleanup(boolean degraded) throws Exception {
+        PendingMessage prior = pending();
+        UUID priorId = UUID.randomUUID();
+        engine.notePublished(prior.externalMessageId, priorId);
+        RelatedMessageRef ref = new RelatedMessageRef("minecraft", "global", "global", prior.externalMessageId);
+        transport.behavior = request -> CompletableFuture.completedFuture(new CentralModerationDecision(
+                CentralModerationDecision.MessageAction.ALLOW, "INGESTED", degraded, "SAFE",
+                null, "NONE", "NONE", "NONE", List.of(), List.of(ref), "policy-v1", "m1", "", false));
+
+        PendingMessage current = pending();
+        engine.submit(current);
+        // Observe deletion only after the completed response has been fully handled.
+        List<UUID> deleted = CompletableFuture.supplyAsync(() -> List.copyOf(actions.deleted), networkExecutor)
+                .get(5, TimeUnit.SECONDS);
+
+        assertEquals(List.of(current), actions.published);
+        assertEquals(degraded ? List.of() : List.of(priorId), deleted);
     }
 
     // ---- Required test 6: 409 id conflict -> fail open + diagnostic, no ID regeneration loop ----
