@@ -381,6 +381,10 @@ public final class CentralModerationEngine {
      * ignored. Deletion is idempotent per external ID.
      */
     public void applyRelatedMessages(List<RelatedMessageRef> refs) {
+        applyRelatedMessages(refs, null);
+    }
+
+    private void applyRelatedMessages(List<RelatedMessageRef> refs, String allowedExternalId) {
         if (refs == null || refs.isEmpty() || retired.get()) {
             return;
         }
@@ -390,7 +394,9 @@ public final class CentralModerationEngine {
             if (ref == null || !ref.isMinecraftSurface()) {
                 continue;
             }
-            if (!ref.isResolvable()) {
+            // The API includes the current alias even on ALLOW. Our local registry is keyed
+            // only by external ID, so a missing or different scope cannot authorize its removal.
+            if (!ref.isResolvable() || ref.externalMessageId().equals(allowedExternalId)) {
                 continue;
             }
             if (deletedExternalIds.containsKey(ref.externalMessageId())) {
@@ -482,7 +488,7 @@ public final class CentralModerationEngine {
                     decision.semanticLabel(), decision.confidence(), decision.reasonCodes(), latencyMs);
             publishIfPending(pending, gen);
             if (!decision.failOpen()) {
-                applyRelatedMessages(decision.relatedMessages());
+                applyRelatedMessages(decision.relatedMessages(), pending.externalMessageId);
             }
             return;
         }

@@ -408,6 +408,69 @@ class CentralModerationEngineTest {
         assertEquals(degraded ? List.of() : List.of(priorId), deleted);
     }
 
+    @ParameterizedTest
+    @CsvSource({"global, false", "global, true", "'', true", "other, true"})
+    void healthyAllowKeepsItsPublishedAliasUntilALaterBlock(String scope, boolean replay) throws Exception {
+        PendingMessage message = pending();
+        UUID priorId = UUID.randomUUID();
+        RelatedMessageRef prior = new RelatedMessageRef("minecraft", "elsewhere", "earlier", pending().externalMessageId);
+        engine.notePublished(prior.externalMessageId(), priorId);
+        // Missing scope is decoded as an empty string. The registry cannot disambiguate by scope.
+        RelatedMessageRef self = new RelatedMessageRef("minecraft", scope, "global", message.externalMessageId);
+        List<RelatedMessageRef> refs = replay
+                ? List.of(prior, self, new RelatedMessageRef("discord", "guild", "chat", "copy"), self, prior)
+                : List.of(self);
+
+        UUID currentId = allowAfterPublication(message, refs, replay);
+        assertEquals(replay ? List.of(priorId) : List.of(), actions.deleted);
+
+        // A later healthy BLOCK can still name that now-prior message exactly once.
+        RelatedMessageRef exact = new RelatedMessageRef("minecraft", "global", "global", message.externalMessageId);
+        transport.behavior = request -> CompletableFuture.completedFuture(
+                blockDecision("SEVERE_HARASSMENT", List.of(exact, exact)));
+        engine.submit(pending());
+        List<UUID> deleted = CompletableFuture.supplyAsync(() -> List.copyOf(actions.deleted), networkExecutor)
+                .get(5, TimeUnit.SECONDS);
+        assertEquals(replay ? List.of(priorId, currentId) : List.of(currentId), deleted);
+    }
+
+    @Test
+    void ignoredCurrentAliasesStillCountTowardTheResponseCap() throws Exception {
+        PendingMessage message = pending();
+        RelatedMessageRef self = new RelatedMessageRef("minecraft", "global", "global", message.externalMessageId);
+        RelatedMessageRef last = new RelatedMessageRef("minecraft", "global", "global", pending().externalMessageId);
+        RelatedMessageRef beyond = new RelatedMessageRef("minecraft", "global", "global", pending().externalMessageId);
+        UUID lastId = UUID.randomUUID();
+        engine.notePublished(last.externalMessageId(), lastId);
+        engine.notePublished(beyond.externalMessageId(), UUID.randomUUID());
+        List<RelatedMessageRef> refs = new ArrayList<>();
+        for (int i = 0; i < 31; i++) {
+            refs.add(self);
+        }
+        refs.add(last); // 32nd entry, the configured limit
+        refs.add(beyond);
+
+        allowAfterPublication(message, refs, true);
+        assertEquals(List.of(lastId), actions.deleted);
+    }
+
+    private UUID allowAfterPublication(PendingMessage message, List<RelatedMessageRef> refs, boolean replay)
+            throws Exception {
+        CompletableFuture<CentralModerationDecision> response = new CompletableFuture<>();
+        transport.behavior = request -> response;
+        engine.submit(message);
+        await(() -> actions.published.size() == 1, "hold expired before healthy ALLOW");
+        UUID currentId = UUID.randomUUID();
+        engine.notePublished(message.externalMessageId, currentId);
+        CentralModerationDecision decision = new CentralModerationDecision(
+                CentralModerationDecision.MessageAction.ALLOW, "INGESTED", false, "SAFE",
+                0.99D, "NONE", "NONE", "NONE", List.of(), refs, "policy-v1", "m1", "", replay);
+        CompletableFuture.runAsync(() -> response.complete(decision), networkExecutor).get(5, TimeUnit.SECONDS);
+        assertEquals(List.of(message), actions.published);
+        assertTrue(actions.removedNotices.isEmpty());
+        return currentId;
+    }
+
     // ---- Required test 6: 409 id conflict -> fail open + diagnostic, no ID regeneration loop ----
 
     @Test
