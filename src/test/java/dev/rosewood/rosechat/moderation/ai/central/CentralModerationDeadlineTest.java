@@ -146,6 +146,92 @@ class CentralModerationDeadlineTest {
         }
     }
 
+    @Test
+    void validatedLateBlockIsKnownBeforeInlinePublishCanDrain() {
+        try (var f = new Fixture(ChannelProfile.MINECRAFT_PUBLIC)) {
+            f.resolveOnPublish = false;
+            f.whilePublishing = () -> assertEquals(QueuedPublicationVerdict.Drain.WITHHOLD_NEW, drain(f));
+            f.submit();
+            f.completeAt(200, block());
+            assertEquals(List.of("publish", "late-notice", "CENTRAL_BLOCK_LATE", "staff"), f.events);
+            assertEquals(List.of(), f.deleted);
+            assertEquals(0, f.metrics.snapshot().lateRetractionRequests());
+        }
+    }
+
+    @Test
+    void verifiedExactQueueBlockSurvivesShortReceiptRetryWithoutExtendingChatHold() {
+        try (var f = new Fixture(ChannelProfile.MINECRAFT_PUBLIC)) {
+            f.resolveOnPublish = false;
+            f.submit();
+            f.completeAt(250, block());
+            for (int attempt = 0; attempt < 5; attempt++) {
+                var copy = List.copyOf(f.scheduler.tasks);
+                f.scheduler.tasks.clear();
+                copy.forEach(Runnable::run);
+            }
+            assertEquals(List.of("publish", "late-notice", "CENTRAL_BLOCK_LATE", "staff",
+                    "staff", "CENTRAL_LATE_DELETE_UNRESOLVED"), f.events);
+            assertEquals(QueuedPublicationVerdict.Drain.WITHHOLD_NEW, drain(f));
+            assertEquals(List.of(), f.deleted);
+            assertEquals(0, f.metrics.snapshot().lateRetractionRequests());
+        }
+    }
+
+    @Test
+    void drainBeforeLateBlockCanOnlyUseExistingExactRetraction() {
+        try (var f = new Fixture(ChannelProfile.MINECRAFT_PUBLIC)) {
+            f.resolveOnPublish = false;
+            f.whilePublishing = () -> assertEquals(QueuedPublicationVerdict.Drain.PUBLISH, drain(f));
+            f.submit();
+            f.nanos.set(TimeUnit.MILLISECONDS.toNanos(200));
+            f.flushQueuedTasks();
+            f.completeAt(250, block());
+            assertEquals(QueuedPublicationVerdict.Drain.PUBLISH, drain(f));
+            f.engine.notePublished("unrelated-event", UUID.randomUUID());
+            assertEquals(List.of(), f.deleted);
+            f.engine.notePublished(f.pending.externalMessageId, f.exactId);
+            f.flushQueuedTasks();
+            assertEquals(List.of(f.exactId), f.deleted);
+        }
+    }
+
+    @Test
+    void malformedTimeoutAndAllowDoNotGiveQueueBlockingAuthority() {
+        for (int scenario = 0; scenario < 3; scenario++) {
+            try (var f = new Fixture(ChannelProfile.MINECRAFT_PUBLIC)) {
+                f.resolveOnPublish = false;
+                f.submit();
+                f.nanos.set(TimeUnit.MILLISECONDS.toNanos(250));
+                if (scenario == 0) f.response.completeExceptionally(new CentralModerationException.MalformedResponse("fixture"));
+                else if (scenario == 1) f.response.completeExceptionally(new CentralModerationException.TimedOut("fixture", null));
+                else f.response.complete(decision(CentralModerationDecision.MessageAction.ALLOW));
+                assertEquals(QueuedPublicationVerdict.Drain.PUBLISH, drain(f));
+                assertEquals(List.of(), f.deleted);
+            }
+        }
+    }
+
+    @Test
+    void privateUnsupportedOrRetiredSubmissionNeverProvidesQueueAuthority() {
+        for (int scenario = 0; scenario < 3; scenario++) {
+            try (var f = new Fixture(scenario == 0 ? ChannelProfile.MINECRAFT_PRIVATE : ChannelProfile.MINECRAFT_PUBLIC, scenario == 2)) {
+                f.resolveOnPublish = false;
+                f.submit();
+                if (scenario == 2) f.engine.retire();
+                f.completeAt(250, block());
+                assertEquals(QueuedPublicationVerdict.Drain.PUBLISH, drain(f));
+                assertEquals(List.of(), f.deleted);
+            }
+        }
+    }
+
+    private static QueuedPublicationVerdict.Drain drain(Fixture fixture) {
+        var event = fixture.pending;
+        return event.queuedPublicationVerdict().atDrain(event.eventId, event.senderId, event.channelId,
+                () -> fixture.engine.isActivePublicationGeneration(event.publicationGeneration()));
+    }
+
     private static CentralModerationDecision block() {
         return decision(CentralModerationDecision.MessageAction.BLOCK);
     }

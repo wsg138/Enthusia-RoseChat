@@ -328,9 +328,12 @@ public final class AiModerationManager implements AutoCloseable, Listener {
                 // generation reference in the envelope, never the pending message or retired engine.
                 var origin = new WeakReference<>(channelTarget.sourceEngine());
                 var source = new LocalCentralPublication.Source(pending.eventId, pending.senderId, pending.channelId);
+                long publicationGeneration = pending.publicationGeneration();
                 var lease = LocalCentralPublication.boundedLease(() -> {
                     CentralModerationEngine original = origin.get();
-                    return original != null && engine == original && centralPublicationStillPublic(source.channelId());
+                    return original != null && engine == original
+                            && original.isActivePublicationGeneration(publicationGeneration)
+                            && centralPublicationStillPublic(source.channelId());
                 }, System::nanoTime, Duration.ofSeconds(30));
                 LocalCentralPublication publication = new LocalCentralPublication(source, lease,
                         messageId -> Bukkit.getScheduler().runTask(plugin, () -> {
@@ -340,7 +343,18 @@ public final class AiModerationManager implements AutoCloseable, Listener {
                             }
                             original.notePublished(source.externalMessageId(), messageId);
                             original.registerMirrorAlias(source.canonicalMessageId(), source.externalMessageId());
-                        }));
+                        }), pending.queuedPublicationVerdict(), () -> {
+                            // Metadata-only confirmed prevention, not a native retraction or receiver receipt.
+                            metrics.deleted(false);
+                            try {
+                                audit(new CentralModerationEngine.AuditRecord(clock.instant(), source.eventId(),
+                                        source.senderId(), "", source.channelId(), "",
+                                        "CENTRAL_SLOWMODE_BLOCK_WITHHELD", "none", null, List.of(), 0L));
+                            } catch (RuntimeException exception) {
+                                plugin.getLogger().warning("Could not write slowmode withholding audit: "
+                                        + exception.getClass().getSimpleName());
+                            }
+                        });
                 channelTarget.channel().send(channelTarget.options().withLocalCentralPublication(publication));
                 return;
             }
