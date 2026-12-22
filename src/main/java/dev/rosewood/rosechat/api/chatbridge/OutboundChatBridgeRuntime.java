@@ -1,6 +1,7 @@
 package dev.rosewood.rosechat.api.chatbridge;
 
 import dev.rosewood.rosechat.api.staff.ChannelClassification;
+import dev.rosewood.rosechat.chat.channel.LocalCentralPublication;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Objects;
@@ -62,16 +63,30 @@ public final class OutboundChatBridgeRuntime {
             String logicalChannelId,
             ChannelClassification classification
     ) {
+        return this.publish(eventId, minecraftPlayerId, displayName, plainText, logicalChannelId,
+                classification, null);
+    }
+
+    public OutboundChatBridgeCoordinator.DispatchResult publish(
+            UUID eventId,
+            UUID minecraftPlayerId,
+            String displayName,
+            String plainText,
+            String logicalChannelId,
+            ChannelClassification classification,
+            LocalCentralPublication.Source centralSource
+    ) {
         Objects.requireNonNull(eventId, "eventId");
         Objects.requireNonNull(minecraftPlayerId, "minecraftPlayerId");
         Objects.requireNonNull(classification, "classification");
 
         long now = this.clock.millis();
         String eventKey = eventId.toString();
+        boolean bound = centralSource != null && centralSource.matches(minecraftPlayerId, logicalChannelId);
         return this.coordinator.publish(new OutboundChatMessage(
                 eventId,
-                "rosechat-mc-" + eventKey,
-                "rosechat-canonical-" + eventKey,
+                bound ? centralSource.externalMessageId() : "rosechat-mc-" + eventKey,
+                bound ? centralSource.canonicalMessageId() : "rosechat-canonical-" + eventKey,
                 now,
                 now + this.messageTtl.toMillis(),
                 logicalChannelId,

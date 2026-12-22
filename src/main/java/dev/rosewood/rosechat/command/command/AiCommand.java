@@ -84,8 +84,8 @@ public class AiCommand extends RoseChatCommand {
                     + " | degraded=" + metrics.centralDegraded());
             sender.sendMessage("Decisions: allow=" + metrics.allows()
                     + " | block=" + metrics.centralBlocked()
-                    + " | delete=" + metrics.deletes()
-                    + " (late=" + metrics.lateDeletes() + ")"
+                    + " | withheld=" + metrics.withheldBeforeBroadcast()
+                    + " | exact late requests=" + metrics.lateRetractionRequests()
                     + " | legacy alert=" + metrics.alerts()
                     + " | legacy shadow flags=" + metrics.shadowFlags());
             sender.sendMessage("Latency: p50=" + metrics.p50LatencyMs() + "ms"

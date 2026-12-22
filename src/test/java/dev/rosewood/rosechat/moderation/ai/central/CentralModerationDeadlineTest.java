@@ -34,6 +34,8 @@ class CentralModerationDeadlineTest {
             f.completeAt(199, block());
             f.flushQueuedTasks();
             assertEquals(List.of("blocked", "CENTRAL_BLOCK_PRE_BROADCAST", "staff"), f.events);
+            assertEquals(1, f.metrics.snapshot().withheldBeforeBroadcast());
+            assertEquals(0, f.metrics.snapshot().lateRetractionRequests());
         }
     }
 
@@ -43,7 +45,7 @@ class CentralModerationDeadlineTest {
             f.submit();
             f.completeAt(200, block());
             f.flushQueuedTasks();
-            assertEquals(List.of("publish", "removed", "CENTRAL_BLOCK_LATE", "staff", "delete"), f.events);
+            assertEquals(List.of("publish", "late-notice", "CENTRAL_BLOCK_LATE", "staff", "delete"), f.events);
             assertEquals(List.of(f.exactId), f.deleted);
         }
     }
@@ -66,7 +68,7 @@ class CentralModerationDeadlineTest {
             f.nanos.set(TimeUnit.MILLISECONDS.toNanos(200));
             f.flushQueuedTasks();
             f.completeAt(250, block());
-            assertEquals(List.of("publish", "removed", "CENTRAL_BLOCK_LATE", "staff", "delete"), f.events);
+            assertEquals(List.of("publish", "late-notice", "CENTRAL_BLOCK_LATE", "staff", "delete"), f.events);
             assertEquals(List.of(f.exactId), f.deleted);
         }
     }
@@ -77,14 +79,31 @@ class CentralModerationDeadlineTest {
             f.resolveOnPublish = false;
             f.submit();
             f.completeAt(250, block());
-            assertEquals(List.of("publish", "removed", "CENTRAL_BLOCK_LATE", "staff"), f.events);
+            assertEquals(List.of("publish", "late-notice", "CENTRAL_BLOCK_LATE", "staff"), f.events);
             assertEquals(List.of(), f.deleted);
+            assertEquals(0, f.metrics.snapshot().lateRetractionRequests());
+            assertEquals(0, f.metrics.snapshot().withheldBeforeBroadcast());
             f.engine.notePublished("different-event", UUID.randomUUID());
             assertEquals(List.of(), f.deleted);
+            assertEquals(0, f.metrics.snapshot().lateRetractionRequests());
             f.engine.notePublished(f.pending.externalMessageId, f.exactId);
             f.nanos.set(TimeUnit.MILLISECONDS.toNanos(270));
             f.flushQueuedTasks();
             assertEquals(List.of(f.exactId), f.deleted);
+            assertEquals(1, f.metrics.snapshot().lateRetractionRequests());
+            assertEquals(0, f.metrics.snapshot().withheldBeforeBroadcast());
+        }
+    }
+
+    @Test
+    void unsupportedPublicProviderDoesNotGuessFromPriorOrRelatedReceipts() {
+        try (var f = new Fixture(ChannelProfile.MINECRAFT_PUBLIC, false)) {
+            f.engine.notePublished("different-event", UUID.randomUUID());
+            f.submit();
+            f.completeAt(250, block());
+            f.flushQueuedTasks();
+            assertEquals(List.of("publish", "CENTRAL_BLOCK_LATE_UNRETRACTABLE", "staff"), f.events);
+            assertEquals(List.of(), f.deleted);
         }
     }
 
@@ -140,6 +159,7 @@ class CentralModerationDeadlineTest {
         final AtomicLong nanos = new AtomicLong();
         final ManualScheduler scheduler = new ManualScheduler();
         final List<String> events = new ArrayList<>();
+        final AiModerationMetrics metrics = new AiModerationMetrics();
         final List<UUID> deleted = new ArrayList<>();
         final UUID exactId = UUID.randomUUID();
         final CompletableFuture<CentralModerationDecision> response = new CompletableFuture<>();
@@ -150,11 +170,15 @@ class CentralModerationDeadlineTest {
         Runnable whilePublishing = () -> { };
 
         Fixture(ChannelProfile profile) {
+            this(profile, profile == ChannelProfile.MINECRAFT_PUBLIC);
+        }
+
+        Fixture(ChannelProfile profile, boolean exactPublicReceiptSupported) {
             var wallClock = Clock.systemUTC();
             engine = new CentralModerationEngine(r -> response, this, PARAMS,
-                    new AiModerationMetrics(), wallClock, scheduler, Runnable::run, nanos::get);
+                    metrics, wallClock, scheduler, Runnable::run, nanos::get);
             pending = new PendingMessage(UUID.randomUUID(), profile, "fixture", "test", "",
-                    List.of(), UUID.randomUUID(), "Test player", "synthetic", profile == ChannelProfile.MINECRAFT_PUBLIC);
+                    List.of(), UUID.randomUUID(), "Test player", "synthetic", exactPublicReceiptSupported);
         }
 
         void submit() {
@@ -191,7 +215,8 @@ class CentralModerationDeadlineTest {
 
         @Override
         public void notifyRemoved(UUID who, String detail) {
-            events.add("removed");
+            assertEquals("AI moderation flagged your public message after the moderation deadline (SYNTHETIC).", detail);
+            events.add("late-notice");
         }
 
         @Override
@@ -202,6 +227,7 @@ class CentralModerationDeadlineTest {
 
         @Override
         public void alertStaff(String detail) {
+            org.junit.jupiter.api.Assertions.assertFalse(detail.startsWith("REMOVED"));
             events.add("staff");
         }
 

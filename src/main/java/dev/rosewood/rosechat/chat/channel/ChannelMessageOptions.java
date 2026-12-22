@@ -2,12 +2,44 @@ package dev.rosewood.rosechat.chat.channel;
 
 import dev.rosewood.rosechat.message.RosePlayer;
 import dev.rosewood.rosechat.message.RoseMessage;
+import java.util.Objects;
 import java.util.UUID;
 
 public record ChannelMessageOptions(RosePlayer sender, String message, String format,
                                     boolean sendToDiscord, String discordId, UUID messageId,
                                     boolean isJson, RoseMessage wrapper, boolean bypassSlowmode,
-                                    boolean bypassStaffBridge, boolean bypassMessageRules) {
+                                    boolean bypassStaffBridge, boolean bypassMessageRules,
+                                    LocalCentralPublication centralPublication) {
+
+    /** Compatibility constructor for existing providers; no local central event is asserted. */
+    public ChannelMessageOptions(RosePlayer sender, String message, String format,
+                                 boolean sendToDiscord, String discordId, UUID messageId,
+                                 boolean isJson, RoseMessage wrapper, boolean bypassSlowmode,
+                                 boolean bypassStaffBridge, boolean bypassMessageRules) {
+        this(sender, message, format, sendToDiscord, discordId, messageId, isJson, wrapper,
+                bypassSlowmode, bypassStaffBridge, bypassMessageRules, null);
+    }
+
+    /** True only for a fresh local message, not an incoming/previously bound dispatch. */
+    public boolean isUnboundLocalPublication() {
+        return messageId == null && wrapper == null && sender != null && centralPublication == null;
+    }
+
+    /** Local dispatch only. The existing messageId is reserved for server-to-server input. */
+    public ChannelMessageOptions withLocalCentralPublication(LocalCentralPublication publication) {
+        if (!isUnboundLocalPublication()) {
+            throw new IllegalStateException("not an unbound local channel message");
+        }
+        return new ChannelMessageOptions(sender, message, format, sendToDiscord, discordId, messageId,
+                isJson, wrapper, bypassSlowmode, bypassStaffBridge, bypassMessageRules,
+                Objects.requireNonNull(publication, "publication"));
+    }
+
+    /** The slowmode queue changes only pacing, not the identity of the original dispatch. */
+    public ChannelMessageOptions forSlowmodeRelease() {
+        return new ChannelMessageOptions(sender, message, format, sendToDiscord, discordId, messageId,
+                isJson, wrapper, true, bypassStaffBridge, bypassMessageRules, centralPublication);
+    }
 
     public static class Builder {
 

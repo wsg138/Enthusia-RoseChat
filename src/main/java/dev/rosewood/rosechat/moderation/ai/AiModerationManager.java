@@ -6,6 +6,8 @@ import dev.rosewood.rosechat.api.RoseChatAPI;
 import dev.rosewood.rosechat.api.staff.ChannelClassification;
 import dev.rosewood.rosechat.chat.channel.Channel;
 import dev.rosewood.rosechat.chat.channel.ChannelMessageOptions;
+import dev.rosewood.rosechat.chat.channel.LocalCentralPublication;
+import dev.rosewood.rosechat.hook.channel.rosechat.RoseChatChannel;
 import dev.rosewood.rosechat.config.Settings;
 import dev.rosewood.rosechat.message.DeletableMessage;
 import dev.rosewood.rosechat.message.RosePlayer;
@@ -15,7 +17,9 @@ import dev.rosewood.rosechat.moderation.ai.central.CentralModerationEngine;
 import dev.rosewood.rosechat.moderation.ai.central.ChannelProfile;
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.lang.ref.WeakReference;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -212,13 +216,14 @@ public final class AiModerationManager implements AutoCloseable, Listener {
                 List.of(),
                 senderId,
                 senderName,
-                options.message()
+                options.message(),
+                channel instanceof RoseChatChannel
         );
         if (deliveryTargets.size() >= MAX_DELIVERY_TARGETS) {
             channel.send(options);
             return;
         }
-        deliveryTargets.put(eventId, new ChannelDeliveryTarget(channel, options, options.sender()));
+        deliveryTargets.put(eventId, new ChannelDeliveryTarget(channel, options, activeEngine));
         activeEngine.submit(pending);
     }
 
@@ -269,7 +274,7 @@ public final class AiModerationManager implements AutoCloseable, Listener {
                 message,
                 false
         );
-        deliveryTargets.put(eventId, new PrivateDeliveryTarget(sender, publisher, blocked));
+        deliveryTargets.put(eventId, new PrivateDeliveryTarget(publisher, blocked));
         activeEngine.submit(pending);
         return true;
     }
@@ -283,7 +288,7 @@ public final class AiModerationManager implements AutoCloseable, Listener {
     }
 
     private boolean eligible(Channel channel, ChannelMessageOptions options, AiModerationConfig current) {
-        if (current == null || !current.enabled() || options.sender() == null
+        if (current == null || !current.enabled() || !options.isUnboundLocalPublication()
                 || !options.sender().isPlayer() || options.sender().getUUID() == null) {
             return false;
         }
@@ -298,6 +303,15 @@ public final class AiModerationManager implements AutoCloseable, Listener {
         return profile == ChannelProfile.MINECRAFT_PUBLIC;
     }
 
+    private boolean centralPublicationStillPublic(String channelId) {
+        try {
+            var staffService = plugin.getStaffService();
+            return staffService != null && staffService.classifyChannel(channelId) == ChannelClassification.PUBLIC;
+        } catch (RuntimeException ignored) {
+            return false; // An unavailable policy must not authorize an optional receipt/export.
+        }
+    }
+
     private final class EngineActions implements CentralModerationEngine.Actions {
         @Override
         public void publish(CentralModerationEngine.PendingMessage pending) {
@@ -306,9 +320,28 @@ public final class AiModerationManager implements AutoCloseable, Listener {
                 return;
             }
             if (target instanceof ChannelDeliveryTarget channelTarget) {
-                Set<UUID> beforeMessageIds = messageIds(channelTarget.sender());
-                channelTarget.channel().send(channelTarget.options());
-                beginResolvePublishedUuid(pending, channelTarget, beforeMessageIds, 0);
+                if (!(channelTarget.channel() instanceof RoseChatChannel)) {
+                    channelTarget.channel().send(channelTarget.options());
+                    return;
+                }
+                // Slowmode can keep an options record indefinitely. Keep only identity and a weak
+                // generation reference in the envelope, never the pending message or retired engine.
+                var origin = new WeakReference<>(channelTarget.sourceEngine());
+                var source = new LocalCentralPublication.Source(pending.eventId, pending.senderId, pending.channelId);
+                var lease = LocalCentralPublication.boundedLease(() -> {
+                    CentralModerationEngine original = origin.get();
+                    return original != null && engine == original && centralPublicationStillPublic(source.channelId());
+                }, System::nanoTime, Duration.ofSeconds(30));
+                LocalCentralPublication publication = new LocalCentralPublication(source, lease,
+                        messageId -> Bukkit.getScheduler().runTask(plugin, () -> {
+                            CentralModerationEngine original = origin.get();
+                            if (original == null || !lease.getAsBoolean()) {
+                                return; // Recheck the exact generation and age across the Bukkit hop.
+                            }
+                            original.notePublished(source.externalMessageId(), messageId);
+                            original.registerMirrorAlias(source.canonicalMessageId(), source.externalMessageId());
+                        }));
+                channelTarget.channel().send(channelTarget.options().withLocalCentralPublication(publication));
                 return;
             }
             if (target instanceof PrivateDeliveryTarget privateTarget) {
@@ -356,69 +389,6 @@ public final class AiModerationManager implements AutoCloseable, Listener {
                     record.confidence() == null ? 0.0D : record.confidence(), 0, record.latencyMs()
             ));
         }
-    }
-
-    private void beginResolvePublishedUuid(
-            CentralModerationEngine.PendingMessage pending,
-            ChannelDeliveryTarget target,
-            Set<UUID> beforeMessageIds,
-            int attempt
-    ) {
-        Bukkit.getScheduler().runTask(plugin, () -> {
-            UUID resolved = uniqueNewMessageId(target, beforeMessageIds);
-            if (resolved != null) {
-                CentralModerationEngine activeEngine = engine;
-                if (activeEngine != null) {
-                    activeEngine.notePublished(pending.externalMessageId, resolved);
-                    activeEngine.registerMirrorAlias(pending.canonicalMessageId, pending.externalMessageId);
-                }
-                return;
-            }
-            if (attempt < 8) {
-                scheduler.schedule(
-                        () -> beginResolvePublishedUuid(pending, target, beforeMessageIds, attempt + 1),
-                        50, TimeUnit.MILLISECONDS);
-            }
-        });
-    }
-
-    private UUID uniqueNewMessageId(ChannelDeliveryTarget target, Set<UUID> beforeMessageIds) {
-        if (target.sender().getPlayerData() == null) {
-            return null;
-        }
-        List<DeletableMessage> messages = target.sender().getPlayerData().getMessageLog().getDeletableMessages();
-        UUID candidate = null;
-        synchronized (messages) {
-            for (int i = messages.size() - 1; i >= 0; i--) {
-                DeletableMessage message = messages.get(i);
-                if (beforeMessageIds.contains(message.getUUID())) {
-                    continue;
-                }
-                if (!Objects.equals(message.getSender(), target.sender().getUUID())
-                        || !Objects.equals(message.getChannel(), target.channel().getId())) {
-                    continue;
-                }
-                if (candidate != null && !candidate.equals(message.getUUID())) {
-                    return null;
-                }
-                candidate = message.getUUID();
-            }
-        }
-        return candidate;
-    }
-
-    private static Set<UUID> messageIds(RosePlayer player) {
-        Set<UUID> ids = new HashSet<>();
-        if (player.getPlayerData() == null) {
-            return ids;
-        }
-        List<DeletableMessage> messages = player.getPlayerData().getMessageLog().getDeletableMessages();
-        synchronized (messages) {
-            for (DeletableMessage message : messages) {
-                ids.add(message.getUUID());
-            }
-        }
-        return ids;
     }
 
     private void deletePublishedOnServerThread(UUID messageId) {
@@ -594,18 +564,16 @@ public final class AiModerationManager implements AutoCloseable, Listener {
     }
 
     private sealed interface DeliveryTarget permits ChannelDeliveryTarget, PrivateDeliveryTarget {
-        RosePlayer sender();
     }
 
     private record ChannelDeliveryTarget(
             Channel channel,
             ChannelMessageOptions options,
-            RosePlayer sender
+            CentralModerationEngine sourceEngine
     ) implements DeliveryTarget {
     }
 
     private record PrivateDeliveryTarget(
-            RosePlayer sender,
             Runnable publisher,
             Runnable blocked
     ) implements DeliveryTarget {

@@ -9,6 +9,7 @@ import dev.rosewood.rosechat.api.event.message.PostParseMessageEvent;
 import dev.rosewood.rosechat.api.event.message.PreParseMessageEvent;
 import dev.rosewood.rosechat.chat.channel.Channel;
 import dev.rosewood.rosechat.chat.channel.ChannelMessageOptions;
+import dev.rosewood.rosechat.chat.channel.LocalCentralPublication;
 import dev.rosewood.rosechat.config.Settings;
 import dev.rosewood.rosechat.hook.channel.ChannelProvider;
 import dev.rosewood.rosechat.hook.channel.rosechat.condition.ConditionalChannel;
@@ -262,6 +263,11 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
 
     private void sendToPlayer(RoseMessage message, RosePlayer receiver, MessageDirection direction,
                               String format, String discordId) {
+        this.sendToPlayer(message, receiver, direction, format, discordId, null);
+    }
+
+    private void sendToPlayer(RoseMessage message, RosePlayer receiver, MessageDirection direction,
+                              String format, String discordId, LocalCentralPublication publication) {
         // Don't send the message if the receiver can't receive it.
         if (!this.canPlayerReceiveMessage(message.getSender(), receiver))
             return;
@@ -320,8 +326,17 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
                 DeletableMessage deletableMessage = message.createDeletableMessage(
                         postParseEvent.getContents().build(ChatComposer.json()), discordId);
 
-                if (receiver.getPlayerData() != null)
+                if (receiver.getPlayerData() != null) {
                     receiver.getPlayerData().getMessageLog().addDeletableMessage(deletableMessage);
+                    if (publication != null) {
+                        try {
+                            publication.acknowledgeSenderLog(receiver.getUUID(), this.getId(),
+                                    deletableMessage.getUUID());
+                        } catch (RuntimeException ignored) {
+                            // A failed receipt cannot undo the successful local delivery.
+                        }
+                    }
+                }
 
                 Bukkit.getPluginManager().callEvent(new MessageReceivedEvent(message, components, receiver));
             }
@@ -358,14 +373,13 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
     private void publishToOutboundBridge(
             RoseMessage message,
             MessageDirection direction,
-            String lineFormat
+            String lineFormat,
+            LocalCentralPublication centralPublication
     ) {
         if (!shouldPublishOutboundBridge(direction, this.getSettings().shouldSendBungeeToDiscord()))
             return;
 
         RoseChat plugin = RoseChat.getInstance();
-        if (plugin.getStaffService() == null)
-            return;
 
         UUID eventId = message.getUUID();
         UUID senderId = message.getSender().getUUID();
@@ -375,10 +389,13 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
             displayName = message.getSender().getName();
 
         if (eventId == null || senderId == null || plainText == null
-                || displayName == null || displayName.isBlank())
+                || displayName == null || displayName.isBlank()
+                || !canOfferCentralEnvelope(centralPublication, senderId, this.getId()))
             return;
 
-        ChannelClassification classification = plugin.getStaffService().classifyChannel(this.getId());
+        ChannelClassification classification = this.currentOutboundClassification(plugin);
+        if (classification != ChannelClassification.PUBLIC)
+            return;
         String resolvedDisplayName = displayName;
         if (plugin.getOutboundChatRenderBridgeRuntime().installed()) {
             try {
@@ -390,7 +407,8 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
                         resolvedDisplayName,
                         plainText,
                         lineFormat,
-                        classification
+                        classification,
+                        centralPublication
                 ));
                 return;
             } catch (RuntimeException failure) {
@@ -404,7 +422,8 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
                 senderId,
                 resolvedDisplayName,
                 plainText,
-                classification
+                classification,
+                centralPublication
         );
     }
 
@@ -416,7 +435,8 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
             String displayName,
             String canonicalPlainText,
             String lineFormat,
-            ChannelClassification classification
+            ChannelClassification classification,
+            LocalCentralPublication centralPublication
     ) {
         try {
             MessageContents body = message.parseMessageForDiscordTransport(
@@ -428,20 +448,21 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
                     lineFormat == null ? "{message}" : lineFormat
             );
 
+            String bodyPlain = body.build(ChatComposer.plain());
+            String bodyMarkdown = body.build(ChatComposer.markdown());
+            String bodyJson = body.build(ChatComposer.json());
+            String linePlain = line.build(ChatComposer.plain());
+            String lineMarkdown = line.build(ChatComposer.markdown());
+            String lineJson = line.build(ChatComposer.json());
+            if (!canOfferPublicExport(classification, this.currentOutboundClassification(plugin))
+                    || !canOfferCentralEnvelope(centralPublication, senderId, this.getId()))
+                return;
+
             OutboundChatRenderBridgeCoordinator.DispatchResult result =
                     plugin.getOutboundChatRenderBridgeRuntime().publish(
-                            eventId,
-                            senderId,
-                            displayName,
-                            canonicalPlainText,
-                            this.getId(),
-                            classification,
-                            body.build(ChatComposer.plain()),
-                            body.build(ChatComposer.markdown()),
-                            body.build(ChatComposer.json()),
-                            line.build(ChatComposer.plain()),
-                            line.build(ChatComposer.markdown()),
-                            line.build(ChatComposer.json())
+                            eventId, senderId, displayName, canonicalPlainText, this.getId(), classification,
+                            bodyPlain, bodyMarkdown, bodyJson, linePlain, lineMarkdown, lineJson,
+                            centralPublication == null ? null : centralPublication.source()
                     );
 
             if (result != OutboundChatRenderBridgeCoordinator.DispatchResult.NO_BRIDGE
@@ -459,7 +480,8 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
                 senderId,
                 displayName,
                 canonicalPlainText,
-                classification
+                classification,
+                centralPublication
         );
     }
 
@@ -469,16 +491,40 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
             UUID senderId,
             String displayName,
             String plainText,
-            ChannelClassification classification
+            ChannelClassification classification,
+            LocalCentralPublication centralPublication
     ) {
+        if (!canOfferPublicExport(classification, this.currentOutboundClassification(plugin))
+                || !canOfferCentralEnvelope(centralPublication, senderId, this.getId()))
+            return;
         plugin.getOutboundChatBridgeRuntime().publish(
                 eventId,
                 senderId,
                 displayName,
                 plainText,
                 this.getId(),
-                classification
+                classification,
+                centralPublication == null ? null : centralPublication.source()
         );
+    }
+
+    static boolean canOfferCentralEnvelope(LocalCentralPublication publication, UUID sender, String channel) {
+        // An expired/broken central association may not fall back to an invented canonical ID.
+        return publication == null || publication.isUsable(sender, channel);
+    }
+
+    private ChannelClassification currentOutboundClassification(RoseChat plugin) {
+        try {
+            var staffService = plugin.getStaffService();
+            return staffService == null ? null : staffService.classifyChannel(this.getId());
+        } catch (RuntimeException ignored) {
+            // Unavailable policy may drop the optional export, never the player's local chat.
+            return null;
+        }
+    }
+
+    static boolean canOfferPublicExport(ChannelClassification captured, ChannelClassification current) {
+        return captured == ChannelClassification.PUBLIC && current == ChannelClassification.PUBLIC;
     }
 
     static boolean shouldPublishOutboundBridge(
@@ -703,13 +749,15 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
         // Send the message to the console if it should be sent in chat.
         this.sendToConsole(message, direction, format, options.discordId());
 
-        // Send the message to the person who sent it.
-        this.sendToPlayer(message, message.getSender(), direction, format, options.discordId());
+        // A central envelope belongs only to this local sender and channel.
+        LocalCentralPublication candidate = options.centralPublication();
+        LocalCentralPublication publication = direction == MessageDirection.PLAYER_TO_SERVER ? candidate : null;
+        this.sendToPlayer(message, message.getSender(), direction, format, options.discordId(), publication);
 
         // Disable spam filter for further messages.
         rules.ignoreMessageLogging();
 
-        this.publishToOutboundBridge(message, direction, format);
+        this.publishToOutboundBridge(message, direction, format, publication);
         this.sendToDiscord(message, direction);
         this.sendToBungee(message, direction);
 
