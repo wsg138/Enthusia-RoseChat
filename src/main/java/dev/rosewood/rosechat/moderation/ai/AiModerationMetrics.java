@@ -16,7 +16,7 @@ public final class AiModerationMetrics {
     private final LongAdder rateLimited = new LongAdder();
     private final LongAdder allows = new LongAdder();
     private final LongAdder alerts = new LongAdder();
-    private final LongAdder deletes = new LongAdder();
+    private final LongAdder withheldBeforeBroadcast = new LongAdder();
     private final LongAdder lateDeletes = new LongAdder();
     private final LongAdder shadowFlags = new LongAdder();
     private final LongAdder centralTimeouts = new LongAdder();
@@ -52,11 +52,18 @@ public final class AiModerationMetrics {
         alerts.increment();
     }
 
+    /** Compatibility counter: pre-broadcast withholding or queuing an exact late retraction. */
     public void deleted(boolean late) {
-        deletes.increment();
         if (late) {
             lateDeletes.increment();
+        } else {
+            withheldBeforeBroadcast.increment();
         }
+    }
+
+    /** An exact retraction was requested, not necessarily received by every client. */
+    public void lateRetractionRequested() {
+        deleted(true);
     }
 
     public void shadowFlagged() {
@@ -98,6 +105,8 @@ public final class AiModerationMetrics {
     public synchronized Snapshot snapshot() {
         List<Long> sorted = new ArrayList<>(latencySamples);
         Collections.sort(sorted);
+        long withheld = withheldBeforeBroadcast.sum();
+        long exactLateRequests = lateDeletes.sum();
         return new Snapshot(
                 requests.sum(),
                 successes.sum(),
@@ -105,8 +114,8 @@ public final class AiModerationMetrics {
                 rateLimited.sum(),
                 allows.sum(),
                 alerts.sum(),
-                deletes.sum(),
-                lateDeletes.sum(),
+                withheld + exactLateRequests,
+                exactLateRequests,
                 shadowFlags.sum(),
                 centralTimeouts.sum(),
                 centralUnavailable.sum(),
@@ -146,5 +155,14 @@ public final class AiModerationMetrics {
             long p95LatencyMs,
             long p99LatencyMs
     ) {
+        /** The original message was withheld; there was no published copy to retract. */
+        public long withheldBeforeBroadcast() {
+            return deletes - lateDeletes;
+        }
+
+        /** Exact requests queued, not verified client receipt of a deletion. */
+        public long lateRetractionRequests() {
+            return lateDeletes;
+        }
     }
 }

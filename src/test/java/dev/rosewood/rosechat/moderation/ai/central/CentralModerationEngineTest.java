@@ -389,11 +389,11 @@ class CentralModerationEngineTest {
         engine.notePublished(message.externalMessageId, exactMessageId);
         future.complete(blockDecision("SEVERE_HARASSMENT", List.of()));
 
-        await(() -> actions.deleted.size() == 1, "late deletion");
+        await(() -> actions.deleted.size() == 1 && metrics.snapshot().lateRetractionRequests() == 1, "exact late retraction request");
 
         assertEquals(exactMessageId, actions.deleted.get(0), "only the exact resolved UUID may be deleted");
         assertEquals(1, actions.removedNotices.size());
-        assertEquals(1, metrics.snapshot().lateDeletes());
+        assertEquals(1, metrics.snapshot().lateRetractionRequests());
     }
 
     // ---- Required test 8: late deletion cannot resolve exact UUID -> no guessed deletion ----
@@ -408,10 +408,11 @@ class CentralModerationEngineTest {
         await(() -> actions.published.size() == 1, "fail-open publication before late BLOCK");
         future.complete(blockDecision("SEVERE_HARASSMENT", List.of()));
 
-        await(() -> actions.staffAlerts.stream().anyMatch(a -> a.contains("could not uniquely identify")),
+        await(() -> actions.staffAlerts.stream().anyMatch(a -> a.contains("no exact publication receipt") && a.contains("no retraction was requested")),
                 "staff alert for unresolvable late deletion");
 
         assertTrue(actions.deleted.isEmpty(), "must never guess a message UUID");
+        assertEquals(0, metrics.snapshot().lateRetractionRequests());
     }
 
     // ---- Required test 9: retroactive related_messages delete only exact Minecraft refs ----

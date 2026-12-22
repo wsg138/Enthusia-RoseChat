@@ -31,20 +31,7 @@ public class SlowmodeTask extends BukkitRunnable {
         if (options == null)
             return;
 
-        options = new ChannelMessageOptions.Builder()
-                .sender(options.sender())
-                .message(options.message())
-                .format(options.format())
-                .sendToDiscord(options.sendToDiscord())
-                .discordId(options.discordId())
-                .messageId(options.messageId())
-                .isJson(options.isJson())
-                .wrapper(options.wrapper())
-                .bypassSlowmode(true)
-                .bypassStaffBridge(options.bypassStaffBridge())
-                .bypassMessageRules(options.bypassMessageRules())
-                .build();
-        this.channel.send(options);
+        this.channel.send(options.forSlowmodeRelease());
     }
 
     public void stop() {

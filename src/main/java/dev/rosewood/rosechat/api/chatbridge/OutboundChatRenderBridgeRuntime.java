@@ -1,6 +1,7 @@
 package dev.rosewood.rosechat.api.chatbridge;
 
 import dev.rosewood.rosechat.api.staff.ChannelClassification;
+import dev.rosewood.rosechat.chat.channel.LocalCentralPublication;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Objects;
@@ -52,16 +53,37 @@ public final class OutboundChatRenderBridgeRuntime {
             String lineMarkdown,
             String lineAdventureJson
     ) {
+        return this.publish(eventId, minecraftPlayerId, displayName, canonicalPlainText, logicalChannelId,
+                classification, bodyPlainText, bodyMarkdown, bodyAdventureJson,
+                linePlainText, lineMarkdown, lineAdventureJson, null);
+    }
+
+    public OutboundChatRenderBridgeCoordinator.DispatchResult publish(
+            UUID eventId,
+            UUID minecraftPlayerId,
+            String displayName,
+            String canonicalPlainText,
+            String logicalChannelId,
+            ChannelClassification classification,
+            String bodyPlainText,
+            String bodyMarkdown,
+            String bodyAdventureJson,
+            String linePlainText,
+            String lineMarkdown,
+            String lineAdventureJson,
+            LocalCentralPublication.Source centralSource
+    ) {
         Objects.requireNonNull(eventId, "eventId");
         Objects.requireNonNull(minecraftPlayerId, "minecraftPlayerId");
         Objects.requireNonNull(classification, "classification");
 
         long now = this.clock.millis();
         String eventKey = eventId.toString();
+        boolean bound = centralSource != null && centralSource.matches(minecraftPlayerId, logicalChannelId);
         OutboundChatMessage base = new OutboundChatMessage(
                 eventId,
-                "rosechat-mc-" + eventKey,
-                "rosechat-canonical-" + eventKey,
+                bound ? centralSource.externalMessageId() : "rosechat-mc-" + eventKey,
+                bound ? centralSource.canonicalMessageId() : "rosechat-canonical-" + eventKey,
                 now,
                 now + this.messageTtl.toMillis(),
                 logicalChannelId,

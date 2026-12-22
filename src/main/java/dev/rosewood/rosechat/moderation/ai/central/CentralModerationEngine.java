@@ -68,10 +68,10 @@ public final class CentralModerationEngine {
         /** Player-facing notice that the message was blocked before publication. */
         void notifyBlocked(UUID senderId, String notice);
 
-        /** Player-facing notice that a published message was removed. */
+        /** Player-facing late moderation notice; the legacy method name is not a delivery receipt. */
         void notifyRemoved(UUID senderId, String notice);
 
-        /** Deletes exactly the given RoseChat message UUID. Never called with a guessed ID. */
+        /** Queues retraction of an exact RoseChat UUID. Does not prove any client received it. */
         void deleteExactMessage(UUID rosechatMessageId);
 
         /** Staff/health diagnostic. Never carries credentials. */
@@ -618,20 +618,20 @@ public final class CentralModerationEngine {
                     decision.confidence(), decision.reasonCodes(), latencyMs);
             actions.alertStaff("BLOCKED " + pending.senderName + " [" + decision.semanticLabel() + "]");
         } else if (late && pending.lateDeletionSupported) {
-            metrics.deleted(true);
             pending.deleteRequested.set(true);
             actions.notifyRemoved(pending.senderId,
-                    "Your public message was removed by AI moderation (" + decision.semanticLabel() + ").");
+                    "AI moderation flagged your public message after the moderation deadline (" + decision.semanticLabel() + ").");
             audit(pending, "CENTRAL_BLOCK_LATE", decision.semanticLabel(),
                     decision.confidence(), decision.reasonCodes(), latencyMs);
-            actions.alertStaff("REMOVED " + pending.senderName + " [" + decision.semanticLabel() + "]");
+            actions.alertStaff("LATE BLOCK " + pending.senderName + " [" + decision.semanticLabel()
+                    + "] moderation deadline passed; retraction requires an exact receipt.");
             tryDeleteExact(pending, gen, 0);
         } else if (late) {
             pendingByExternalId.remove(pending.externalMessageId);
             audit(pending, "CENTRAL_BLOCK_LATE_UNRETRACTABLE", decision.semanticLabel(),
                     decision.confidence(), decision.reasonCodes(), latencyMs);
             actions.alertStaff("LATE BLOCK " + pending.senderName + " [" + decision.semanticLabel()
-                    + "] private message was already delivered; exact retraction is unsupported.");
+                    + "] " + surface + " passed the moderation deadline; exact retraction is unsupported.");
         } else {
             audit(pending, "CENTRAL_BLOCK_RACE_NOOP", decision.semanticLabel(),
                     decision.confidence(), decision.reasonCodes(), latencyMs);
@@ -648,8 +648,8 @@ public final class CentralModerationEngine {
             return;
         }
         if (attempt >= params.lateResolveMaxAttempts()) {
-            actions.alertStaff("AI moderation could not uniquely identify the message UUID for late deletion of "
-                    + pending.externalMessageId + "; refusing to guess and leaving chat safe.");
+            actions.alertStaff("AI moderation has no exact publication receipt for "
+                    + pending.externalMessageId + "; no retraction was requested.");
             audit(pending, "CENTRAL_LATE_DELETE_UNRESOLVED", "none", null, List.of(), 0L);
             pendingByExternalId.remove(pending.externalMessageId);
             return;
@@ -667,6 +667,7 @@ public final class CentralModerationEngine {
         }
         pendingByExternalId.remove(pending.externalMessageId);
         actions.deleteExactMessage(messageId);
+        metrics.lateRetractionRequested();
     }
 
     private void publishIfPending(PendingMessage pending, long gen) {
