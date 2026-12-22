@@ -181,9 +181,8 @@ public final class CentralModerationClient {
             }
             return new CentralModerationDecision(
                     messageAction,
-                    optionalString(root, "ingestion_status"),
-                    root.has("degraded") && !root.get("degraded").isJsonNull()
-                            && root.get("degraded").getAsBoolean(),
+                    ingestionStatus(root),
+                    degradedMarker(root),
                     optionalString(root, "semantic_label"),
                     root.has("confidence") && !root.get("confidence").isJsonNull()
                             ? root.get("confidence").getAsDouble() : null,
@@ -204,6 +203,26 @@ public final class CentralModerationClient {
             throw new CentralModerationException.MalformedResponse(
                     "central response could not be parsed: " + exception.getClass().getSimpleName(), exception);
         }
+    }
+
+    private static String ingestionStatus(JsonObject root) {
+        JsonElement value = root.get("ingestion_status");
+        if (value == null || value.isJsonNull()) {
+            return "";
+        }
+        return requiredString(root, "ingestion_status");
+    }
+
+    private static boolean degradedMarker(JsonObject root) {
+        if (!root.has("degraded")) {
+            // Older valid replies omit the wire field whose API default is false.
+            return false;
+        }
+        JsonElement value = root.get("degraded");
+        if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isBoolean()) {
+            throw new CentralModerationException.MalformedResponse("central response has invalid degraded marker");
+        }
+        return value.getAsBoolean();
     }
 
     private List<RelatedMessageRef> relatedMessages(JsonObject root) {
@@ -235,7 +254,11 @@ public final class CentralModerationClient {
         if (!root.has(key) || root.get(key).isJsonNull()) {
             throw new CentralModerationException.MalformedResponse("central response is missing " + key);
         }
-        return root.get(key).getAsString();
+        JsonElement value = root.get(key);
+        if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) {
+            throw new CentralModerationException.MalformedResponse("central response needs a string for " + key);
+        }
+        return value.getAsString();
     }
 
     private static String optionalString(JsonObject root, String key) {

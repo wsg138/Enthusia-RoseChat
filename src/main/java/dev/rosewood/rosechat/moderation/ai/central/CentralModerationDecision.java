@@ -42,16 +42,17 @@ public record CentralModerationDecision(
     }
 
     /**
-     * The contract's fail-open markers: a degraded response or an explicit
-     * {@code FAIL_OPEN} ingestion status must always be treated as ALLOW.
+     * The contract's fail-open markers: a degraded response or explicit
+     * {@code FAIL_OPEN} is non-enforcing. A BLOCK must also positively
+     * acknowledge ingestion; missing, skipped and unknown statuses cannot block.
      */
     public boolean failOpen() {
-        return degraded || "FAIL_OPEN".equalsIgnoreCase(ingestionStatus);
+        return degraded || "FAIL_OPEN".equalsIgnoreCase(ingestionStatus)
+                || (messageAction == MessageAction.BLOCK && !"INGESTED".equalsIgnoreCase(ingestionStatus));
     }
 
     /**
-     * @return {@code true} only when the service explicitly BLOCKs and the
-     * response is not a fail-open/degraded response.
+     * @return {@code true} only for a successfully ingested, nondegraded BLOCK.
      */
     public boolean enforceBlock() {
         return messageAction == MessageAction.BLOCK && !failOpen();

@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 
 /**
  * Bukkit-free lifecycle engine for central Policy-v1 moderation.
@@ -40,7 +41,7 @@ import java.util.concurrent.atomic.AtomicReference;
  *   <li>generation fencing so stale async completions cannot act after reload/retire;</li>
  *   <li>exact-message late deletion: only a UUID resolved through the {@link CentralModerationIds.IdRegistry}
  *       is ever deleted, never a guess;</li>
- *   <li>retroactive {@code related_messages} handling restricted to resolvable Minecraft references;</li>
+ *   <li>inline responses only enforce the exact current event; related references are not retraction grants;</li>
  *   <li>idempotent deletion: the current and retroactive paths share one deletion ledger.</li>
  * </ul>
  *
@@ -248,6 +249,7 @@ public final class CentralModerationEngine {
     private final Clock clock;
     private final ScheduledExecutorService scheduler;
     private final Executor networkExecutor;
+    private final LongSupplier nanoTime;
     private final CentralModerationIds.IdRegistry idRegistry = new CentralModerationIds.IdRegistry();
 
     private final AtomicLong generation = new AtomicLong();
@@ -277,6 +279,19 @@ public final class CentralModerationEngine {
             ScheduledExecutorService scheduler,
             Executor networkExecutor
     ) {
+        this(transport, actions, params, metrics, clock, scheduler, networkExecutor, System::nanoTime);
+    }
+
+    CentralModerationEngine(
+            Transport transport,
+            Actions actions,
+            EngineParams params,
+            AiModerationMetrics metrics,
+            Clock clock,
+            ScheduledExecutorService scheduler,
+            Executor networkExecutor,
+            LongSupplier nanoTime
+    ) {
         this.transport = Objects.requireNonNull(transport, "transport");
         this.actions = Objects.requireNonNull(actions, "actions");
         this.params = Objects.requireNonNull(params, "params");
@@ -284,6 +299,7 @@ public final class CentralModerationEngine {
         this.clock = Objects.requireNonNull(clock, "clock");
         this.scheduler = Objects.requireNonNull(scheduler, "scheduler");
         this.networkExecutor = Objects.requireNonNull(networkExecutor, "networkExecutor");
+        this.nanoTime = Objects.requireNonNull(nanoTime, "nanoTime");
     }
 
     /**
@@ -301,6 +317,7 @@ public final class CentralModerationEngine {
      */
     public void submit(PendingMessage pending) {
         Objects.requireNonNull(pending, "pending");
+        long started = nanoTime.getAsLong();
         long gen = generation.get();
         if (retired.get()) {
             publishFailOpen(pending, gen);
@@ -325,7 +342,6 @@ public final class CentralModerationEngine {
                 TimeUnit.MILLISECONDS
         );
         metrics.requestStarted();
-        long started = System.nanoTime();
         networkExecutor.execute(() -> {
             if (retired.get() || generation.get() != gen) {
                 finishRequest();
@@ -375,10 +391,12 @@ public final class CentralModerationEngine {
     }
 
     /**
-     * Applies retroactive deletion references from a central response. Only
-     * references that name the Minecraft surface and resolve through this
-     * instance's ID registry are deleted. Discord/foreign references are
-     * ignored. Deletion is idempotent per external ID.
+     * Compatibility helper for a separately authorized exact retraction.
+     * The caller must already have established retraction authority, scope,
+     * lifetime, and the destination's exact publication receipt. The helpers
+     * here only resolve and deduplicate known Minecraft IDs; they are not an
+     * authorization check. Never pass mixed inline {@code related_messages},
+     * evidence, or unadjudicated candidates. No inline caller is wired.
      */
     public void applyRelatedMessages(List<RelatedMessageRef> refs) {
         if (refs == null || refs.isEmpty() || retired.get()) {
@@ -472,7 +490,7 @@ public final class CentralModerationEngine {
         if (!decision.modelVersion().isBlank()) {
             lastModelVersion.set(decision.modelVersion());
         }
-        if (decision.failOpen() || decision.messageAction() == CentralModerationDecision.MessageAction.ALLOW) {
+        if (!decision.enforceBlock()) {
             metrics.allowed();
             if (decision.degraded()) {
                 metrics.centralDegraded();
@@ -480,12 +498,14 @@ public final class CentralModerationEngine {
             audit(pending,
                     decision.failOpen() ? "CENTRAL_DEGRADED_ALLOW" : "CENTRAL_ALLOW",
                     decision.semanticLabel(), decision.confidence(), decision.reasonCodes(), latencyMs);
+            // The API includes canonical message references even on ALLOW.
+            // Evidence/identity refs and staff routing do not authorize removal.
             publishIfPending(pending, gen);
-            applyRelatedMessages(decision.relatedMessages());
             return;
         }
-        enforceBlock(pending, gen, decision, latencyMs);
-        applyRelatedMessages(decision.relatedMessages());
+        enforceBlock(pending, gen, decision, startedNanos, latencyMs);
+        // Structured refs mix identity aliases and prior retraction candidates.
+        // Inline moderation may act only on this pending event.
     }
 
     private void completeWithFailure(PendingMessage pending, long gen, long startedNanos, Throwable failure) {
@@ -551,18 +571,41 @@ public final class CentralModerationEngine {
         }
     }
 
-    private void enforceBlock(PendingMessage pending, long gen, CentralModerationDecision decision, long latencyMs) {
+    private void enforceBlock(PendingMessage pending, long gen, CentralModerationDecision decision,
+                              long startedNanos, long latencyMs) {
         if (!pending.enforced.compareAndSet(false, true)) {
             return;
         }
+        // An overdue timer must not let a late response suppress publication.
+        // Claim either publication or blocking through the same atomic state as the timer.
+        MessageState previous = pending.state.getAndUpdate(state -> {
+            if (state != MessageState.PENDING) {
+                return state;
+            }
+            return nanoTime.getAsLong() - startedNanos >= params.maxChatHold().toNanos()
+                    ? MessageState.PUBLISHED : MessageState.BLOCKED;
+        });
+        boolean claimedPublication = previous == MessageState.PENDING
+                && pending.state.get() == MessageState.PUBLISHED;
+        if (claimedPublication) {
+            ScheduledFuture<?> timer = pending.holdTimer;
+            if (timer != null) {
+                timer.cancel(false);
+            }
+            pendingByExternalId.remove(pending.externalMessageId);
+            safePublish(pending);
+        }
+        // The new inline publication may call back into reload/retire. Do not
+        // resume enforcement under a generation the request did not belong to.
+        if (retired.get() || generation.get() != gen) {
+            return;
+        }
         metrics.centralBlocked();
-        MessageState previous = pending.state.getAndUpdate(state ->
-                state == MessageState.PENDING ? MessageState.BLOCKED : state);
-        boolean late = previous == MessageState.PUBLISHED;
+        boolean late = claimedPublication || previous == MessageState.PUBLISHED;
         String surface = pending.profile == ChannelProfile.MINECRAFT_PRIVATE
                 ? "private message"
                 : "public message";
-        if (previous == MessageState.PENDING) {
+        if (previous == MessageState.PENDING && !claimedPublication) {
             metrics.deleted(false);
             ScheduledFuture<?> timer = pending.holdTimer;
             if (timer != null) {
@@ -576,14 +619,13 @@ public final class CentralModerationEngine {
             actions.alertStaff("BLOCKED " + pending.senderName + " [" + decision.semanticLabel() + "]");
         } else if (late && pending.lateDeletionSupported) {
             metrics.deleted(true);
-            long blockGen = generation.get();
             pending.deleteRequested.set(true);
             actions.notifyRemoved(pending.senderId,
                     "Your public message was removed by AI moderation (" + decision.semanticLabel() + ").");
             audit(pending, "CENTRAL_BLOCK_LATE", decision.semanticLabel(),
                     decision.confidence(), decision.reasonCodes(), latencyMs);
             actions.alertStaff("REMOVED " + pending.senderName + " [" + decision.semanticLabel() + "]");
-            tryDeleteExact(pending, blockGen, 0);
+            tryDeleteExact(pending, gen, 0);
         } else if (late) {
             pendingByExternalId.remove(pending.externalMessageId);
             audit(pending, "CENTRAL_BLOCK_LATE_UNRETRACTABLE", decision.semanticLabel(),
@@ -726,7 +768,7 @@ public final class CentralModerationEngine {
         }
     }
 
-    private static long elapsedMs(long startedNanos) {
-        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos);
+    private long elapsedMs(long startedNanos) {
+        return TimeUnit.NANOSECONDS.toMillis(nanoTime.getAsLong() - startedNanos);
     }
 }
