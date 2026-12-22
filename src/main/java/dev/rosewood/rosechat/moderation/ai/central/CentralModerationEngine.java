@@ -176,6 +176,8 @@ public final class CentralModerationEngine {
         private final AtomicReference<MessageState> state = new AtomicReference<>(MessageState.PENDING);
         private final AtomicBoolean enforced = new AtomicBoolean();
         private final AtomicBoolean deleteRequested = new AtomicBoolean();
+        private final QueuedPublicationVerdict queuedPublicationVerdict;
+        private volatile long publicationGeneration = -1;
         private volatile ScheduledFuture<?> holdTimer;
 
         public PendingMessage(
@@ -217,6 +219,16 @@ public final class CentralModerationEngine {
             this.senderName = senderName == null ? "" : senderName;
             this.text = text == null ? "" : text;
             this.lateDeletionSupported = lateDeletionSupported;
+            this.queuedPublicationVerdict = new QueuedPublicationVerdict(this.eventId, this.senderId, this.channelId);
+        }
+
+        /** Read/consume at actual slowmode drain; never authorizes an exact post-send deletion. */
+        public QueuedPublicationVerdict queuedPublicationVerdict() {
+            return queuedPublicationVerdict;
+        }
+
+        public long publicationGeneration() {
+            return publicationGeneration;
         }
 
         CentralModerationRequest toRequest(Instant occurredAt) {
@@ -319,6 +331,7 @@ public final class CentralModerationEngine {
         Objects.requireNonNull(pending, "pending");
         long started = nanoTime.getAsLong();
         long gen = generation.get();
+        pending.publicationGeneration = gen;
         if (retired.get()) {
             publishFailOpen(pending, gen);
             return;
@@ -388,6 +401,11 @@ public final class CentralModerationEngine {
         if (pending != null && pending.deleteRequested.get()) {
             tryDeleteExact(pending, generation.get(), 0);
         }
+    }
+
+    /** A retired engine must not authorize a still-pending local queue action. */
+    public boolean isActivePublicationGeneration(long expected) {
+        return !retired.get() && generation.get() == expected;
     }
 
     /**
@@ -587,6 +605,12 @@ public final class CentralModerationEngine {
         });
         boolean claimedPublication = previous == MessageState.PENDING
                 && pending.state.get() == MessageState.PUBLISHED;
+        boolean late = claimedPublication || previous == MessageState.PUBLISHED;
+        if (late && pending.lateDeletionSupported && pending.profile == ChannelProfile.MINECRAFT_PUBLIC
+                && isActivePublicationGeneration(gen)) {
+            // Fence the exact dequeue before inline publication can enqueue and drain.
+            pending.queuedPublicationVerdict.recordValidLateBlock();
+        }
         if (claimedPublication) {
             ScheduledFuture<?> timer = pending.holdTimer;
             if (timer != null) {
@@ -601,7 +625,6 @@ public final class CentralModerationEngine {
             return;
         }
         metrics.centralBlocked();
-        boolean late = claimedPublication || previous == MessageState.PUBLISHED;
         String surface = pending.profile == ChannelProfile.MINECRAFT_PRIVATE
                 ? "private message"
                 : "public message";
@@ -641,6 +664,10 @@ public final class CentralModerationEngine {
     private void tryDeleteExact(PendingMessage pending, long gen, int attempt) {
         if (retired.get() || generation.get() != gen) {
             return;
+        }
+        if (pending.queuedPublicationVerdict.wasWithheldAtDrain()) {
+            pendingByExternalId.remove(pending.externalMessageId, pending);
+            return; // The actual queue withheld it; no native publication needs removal.
         }
         UUID messageId = idRegistry.resolveMessageId(pending.externalMessageId);
         if (messageId != null) {

@@ -1,6 +1,7 @@
 package dev.rosewood.rosechat.chat.channel;
 
 import dev.rosewood.rosechat.moderation.ai.central.CentralModerationIds;
+import dev.rosewood.rosechat.moderation.ai.central.QueuedPublicationVerdict;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.UUID;
@@ -37,12 +38,39 @@ public final class LocalCentralPublication {
     private final Source source;
     private final BooleanSupplier validLease;
     private final Consumer<UUID> acknowledgement;
+    private final QueuedPublicationVerdict queuedVerdict;
+    private final Runnable recordQueueWithheld;
     private final AtomicBoolean acknowledged = new AtomicBoolean();
 
     public LocalCentralPublication(Source source, BooleanSupplier validLease, Consumer<UUID> acknowledgement) {
+        this(source, validLease, acknowledgement, null, () -> {});
+    }
+
+    public LocalCentralPublication(Source source, BooleanSupplier validLease, Consumer<UUID> acknowledgement,
+                                   QueuedPublicationVerdict queuedVerdict, Runnable recordQueueWithheld) {
         this.source = Objects.requireNonNull(source, "source");
         this.validLease = Objects.requireNonNull(validLease, "validLease");
         this.acknowledgement = Objects.requireNonNull(acknowledgement, "acknowledgement");
+        this.queuedVerdict = queuedVerdict;
+        this.recordQueueWithheld = Objects.requireNonNull(recordQueueWithheld, "recordQueueWithheld");
+    }
+
+    /** Evaluate only a real slowmode dequeue, before native logging, sends or providers. */
+    public boolean withholdAtSlowmodeDrain(UUID sender, String channel) {
+        if (queuedVerdict == null || !source.matches(sender, channel)) {
+            return false;
+        }
+        var result = queuedVerdict.atDrain(source.eventId(), sender, channel, () -> {
+            try {
+                return validLease.getAsBoolean();
+            } catch (RuntimeException ignored) {
+                return false; // Missing current policy/epoch remains fail-open for delivery.
+            }
+        });
+        if (result == QueuedPublicationVerdict.Drain.WITHHOLD_NEW) {
+            recordQueueWithheld.run();
+        }
+        return result != QueuedPublicationVerdict.Drain.PUBLISH;
     }
 
     /** A local queue may outlive its moderation engine. Never refresh this deadline on dequeuing. */

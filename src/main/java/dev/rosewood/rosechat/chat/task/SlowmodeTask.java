@@ -3,7 +3,8 @@ package dev.rosewood.rosechat.chat.task;
 import dev.rosewood.rosechat.RoseChat;
 import dev.rosewood.rosechat.chat.channel.Channel;
 import dev.rosewood.rosechat.chat.channel.ChannelMessageOptions;
-import org.bukkit.Bukkit;
+import java.util.UUID;
+import java.util.function.Function;
 import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.scheduler.BukkitTask;
 
@@ -27,10 +28,19 @@ public class SlowmodeTask extends BukkitRunnable {
 
     @Override
     public void run() {
+        releaseNext(options -> options.sender() == null ? null : options.sender().getUUID());
+    }
+
+    void releaseNext(Function<ChannelMessageOptions, UUID> senderId) {
         ChannelMessageOptions options = this.channel.getMessageLog().getAndRemoveNextMessage();
         if (options == null)
             return;
 
+        var publication = options.centralPublication();
+        if (publication != null && options.messageId() == null && options.wrapper() == null
+                && publication.withholdAtSlowmodeDrain(senderId.apply(options), this.channel.getId())) {
+            return;
+        }
         this.channel.send(options.forSlowmodeRelease());
     }
 
