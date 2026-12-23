@@ -9,11 +9,13 @@ import dev.rosewood.rosechat.command.command.DeleteMessageCommand;
 import dev.rosewood.rosechat.command.command.EmojiCommand;
 import dev.rosewood.rosechat.command.command.IgnoreCommand;
 import dev.rosewood.rosechat.command.command.IgnorelistCommand;
+import dev.rosewood.rosechat.command.command.JoinMessageCommand;
 import dev.rosewood.rosechat.command.command.MessageCommand;
 import dev.rosewood.rosechat.command.command.MuteCommand;
 import dev.rosewood.rosechat.command.command.NickColorCommand;
 import dev.rosewood.rosechat.command.command.NicknameCommand;
 import dev.rosewood.rosechat.command.command.PingCommand;
+import dev.rosewood.rosechat.command.command.PingsCommand;
 import dev.rosewood.rosechat.command.command.RealnameCommand;
 import dev.rosewood.rosechat.command.command.ReplyCommand;
 import dev.rosewood.rosechat.command.command.SocialSpyCommand;
@@ -48,6 +50,7 @@ public class CommandManager extends AbstractCommandManager {
                 DeleteMessageCommand::new,
                 IgnoreCommand::new,
                 IgnorelistCommand::new,
+                JoinMessageCommand::new,
                 MessageCommand::new,
                 MuteCommand::new,
                 NickColorCommand::new,
@@ -60,6 +63,7 @@ public class CommandManager extends AbstractCommandManager {
                 ToggleSoundCommand::new,
                 UnmuteCommand::new,
                 PingCommand::new,
+                PingsCommand::new,
                 EmojiCommand::new
         );
     }

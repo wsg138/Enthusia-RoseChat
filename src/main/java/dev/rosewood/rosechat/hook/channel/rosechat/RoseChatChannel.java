@@ -7,6 +7,7 @@ import dev.rosewood.rosechat.api.staff.ChannelClassification;
 import dev.rosewood.rosechat.api.event.message.MessageReceivedEvent;
 import dev.rosewood.rosechat.api.event.message.PostParseMessageEvent;
 import dev.rosewood.rosechat.api.event.message.PreParseMessageEvent;
+import dev.rosewood.rosechat.chat.PlayerMentions;
 import dev.rosewood.rosechat.chat.channel.Channel;
 import dev.rosewood.rosechat.chat.channel.ChannelMessageOptions;
 import dev.rosewood.rosechat.config.Settings;
@@ -22,6 +23,7 @@ import dev.rosewood.rosechat.message.tokenizer.composer.ChatComposer;
 import dev.rosewood.rosechat.message.MessageRules;
 import dev.rosewood.rosechat.message.contents.MessageContents;
 import dev.rosewood.rosechat.message.RoseMessage;
+import dev.rosewood.rosegarden.utils.NMSUtil;
 import dev.rosewood.rosegarden.utils.StringPlaceholders;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -29,6 +31,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Predicate;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.World;
@@ -36,6 +40,8 @@ import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.entity.Player;
 
 public class RoseChatChannel extends ConditionalChannel implements Spyable {
+
+    private static final PlayerMentions MENTIONS = new PlayerMentions();
 
     // Channel Settings
     protected int radius;
@@ -45,6 +51,7 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
     protected boolean keepFormatOverBungee;
     protected List<String> worlds;
     protected List<String> servers;
+    private boolean shadowUnconditionalAudience;
 
     public RoseChatChannel(ChannelProvider provider) {
         super(provider);
@@ -62,6 +69,7 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
         this.keepFormatOverBungee = config.contains("keep-format") && config.getBoolean("keep-format");
         this.worlds = config.contains("worlds") ? config.getStringList("worlds") : new ArrayList<>();
         this.servers = config.contains("servers") ? config.getStringList("servers") : new ArrayList<>();
+        this.shadowUnconditionalAudience = !config.contains("join-conditions") && !config.contains("receive-conditions");
     }
 
      // Auto Join Functions
@@ -99,7 +107,14 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
         return this.worlds.contains(from.getName());
     }
 
-     // Recipient Functions
+     /** Only the ordinary unrestricted server-wide channel is eligible for shadow observation. */
+    public final boolean isShadowPublicChannel() {
+        return this.getClass() == RoseChatChannel.class && this.visibleAnywhere && this.joinable
+                && this.radius == -1 && this.worlds.isEmpty() && this.shadowUnconditionalAudience
+                && !this.hasAudienceConditions();
+    }
+
+    // Recipient Functions
 
     /**
      * Retrieves a list of players who should receive messages when visible-anywhere is enabled.
@@ -209,9 +224,7 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
 
         // This message is likely sent from discord to minecraft.
         if (options.wrapper() != null) {
-            if (!this.passesStaffPreflight(options, options.wrapper()))
-                return;
-            this.send(options, options.wrapper(), MessageDirection.DISCORD_TO_MINECRAFT, new MessageRules());
+            this.sendDiscordAfterPreflight(options);
             return;
         }
 
@@ -261,7 +274,13 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
     // Send To Functions
 
     private void sendToPlayer(RoseMessage message, RosePlayer receiver, MessageDirection direction,
-                              String format, String discordId) {
+                              String format, ChannelMessageOptions options) {
+        this.sendToPlayer(message, receiver, direction, format, options.discordId(), null, false, options.playerChatOrigin());
+    }
+
+    private void sendToPlayer(RoseMessage message, RosePlayer receiver, MessageDirection direction,
+                              String format, String discordId, PendingPrivateChat pendingPrivateChat,
+                              boolean spy, boolean playerChatOrigin) {
         // Don't send the message if the receiver can't receive it.
         if (!this.canPlayerReceiveMessage(message.getSender(), receiver))
             return;
@@ -273,7 +292,10 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
 
         // Send the message to the player asynchronously.
         RoseChat.MESSAGE_THREAD_POOL.execute(() -> {
+            Consumer<String> acceptedPrivateChat = this.preparePrivateChat(pendingPrivateChat);
             MessageOutputs outputs;
+            boolean mentionChannel = PlayerMentions.allowed(this.getId(),
+                    playerChatOrigin && direction == MessageDirection.PLAYER_TO_SERVER && discordId == null, spy);
 
             // If the message is a JSON message, parse it before sending.
             if (direction == MessageDirection.SERVER_TO_SERVER_RAW) {
@@ -307,6 +329,7 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
                 MessageContents components = discordId == null ?
                         message.parse(receiver, format) : message.parseMessageFromDiscord(receiver, format, discordId);
 
+                String beforePostParse = pendingPrivateChat == null ? null : canonicalRender(components);
                 PostParseMessageEvent postParseEvent = new PostParseMessageEvent(message, receiver, direction, components);
                 Bukkit.getPluginManager().callEvent(postParseEvent);
 
@@ -315,7 +338,17 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
 
                 outputs = postParseEvent.getContents().outputs();
 
-                receiver.send(postParseEvent.getContents());
+                boolean mention = mentionChannel && message.getSender().isPlayer() && receiver.isPlayer()
+                        && !receiver.getUUID().equals(message.getSender().getUUID())
+                        && PlayerMentions.matches(message.getPlayerInput(), receiver.getRealName());
+                if (!mention || !deliverMention(message.getSender(), receiver, postParseEvent.getContents()))
+                    receiver.send(postParseEvent.getContents());
+
+                if (acceptedPrivateChat != null && pendingPrivateChat != null && beforePostParse != null
+                        && pendingPrivateChat.message().text().equals(message.getPlayerInput())
+                        && beforePostParse.equals(canonicalRender(postParseEvent.getContents()))) {
+                    this.notifyPrivateChatAccepted(acceptedPrivateChat, postParseEvent.getContents());
+                }
 
                 DeletableMessage deletableMessage = message.createDeletableMessage(
                         postParseEvent.getContents().build(ChatComposer.json()), discordId);
@@ -344,7 +377,8 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
             if (!receiver.isPlayer())
                 return;
 
-            if (!outputs.getTaggedPlayers().contains(receiver.getUUID()))
+            // A native @tag may also have matched. Never play both cues.
+            if (mentionChannel || spy || !outputs.getTaggedPlayers().contains(receiver.getUUID()))
                 return;
 
             if ((receiver.getPlayerData() != null && !receiver.getPlayerData().hasTagSounds()) || outputs.getSound() == null)
@@ -353,6 +387,36 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
             Player player = receiver.asPlayer();
             player.playSound(player.getLocation(), outputs.getSound(), 1.0f, 1.0f);
         });
+    }
+
+    private boolean acceptsMention(RosePlayer sender, RosePlayer receiver) {
+        var data = receiver.getPlayerData();
+        Player from = sender.asPlayer();
+        Player to = receiver.asPlayer();
+        return data != null && data.hasTagSounds() && !data.isChannelHidden(this.getId())
+                && !data.getIgnoringPlayers().contains(sender.getUUID())
+                && from != null && to != null && from.canSee(to) && to.canSee(from)
+                && !MessageUtils.isPlayerVanished(to) && !MessageUtils.isPlayerVanished(from);
+    }
+
+    private boolean deliverMention(RosePlayer sender, RosePlayer receiver, MessageContents contents) {
+        if (!NMSUtil.isPaper() || !acceptsMention(sender, receiver))
+            return false;
+
+        var rendered = contents.build(ChatComposer.adventure().decorated());
+        var highlighted = PlayerMentions.highlight(rendered, receiver.getRealName());
+        Player target = receiver.asPlayer();
+        // A native @tag may be rendered as the recipient's nickname.
+        if (target == null || (rendered == highlighted && !contents.outputs().getTaggedPlayers().contains(receiver.getUUID())))
+            return false;
+
+        target.sendMessage(highlighted);
+        Bukkit.getScheduler().runTask(RoseChat.getInstance(), () -> {
+            if (target.isOnline() && receiver.asPlayer() == target && acceptsMention(sender, receiver)
+                    && MENTIONS.claim(target.getUniqueId(), System.nanoTime() / 1_000_000L))
+                target.playSound(target.getLocation(), "minecraft:entity.chicken.egg", 0.22f, 1.5f);
+        });
+        return true;
     }
 
     private void publishToOutboundBridge(
@@ -555,10 +619,28 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
         if (preParseEvent.isCancelled())
             return;
 
+        // Offline Vault lookups can require a database round trip. Use the same
+        // parsing pool as player recipients while keeping console events on the server thread.
+        if (direction == MessageDirection.DISCORD_TO_MINECRAFT && message.getSender().isOffline()) {
+            RoseChat plugin = RoseChat.getInstance();
+            RoseChat.MESSAGE_THREAD_POOL.execute(() -> {
+                MessageContents components = message.parseMessageFromDiscord(console, format, discordId);
+                if (plugin.isEnabled()) {
+                    Bukkit.getScheduler().runTask(plugin,
+                            () -> this.finishConsoleMessage(message, console, direction, components));
+                }
+            });
+            return;
+        }
+
         MessageContents components = direction == MessageDirection.PLAYER_TO_SERVER ?
                 message.parse(console, format) :
                 message.parseMessageFromDiscord(console, format, discordId);
+        this.finishConsoleMessage(message, console, direction, components);
+    }
 
+    private void finishConsoleMessage(RoseMessage message, RosePlayer console, MessageDirection direction,
+                                      MessageContents components) {
         PostParseMessageEvent postParseEvent = new PostParseMessageEvent(message, console, direction, components);
         Bukkit.getPluginManager().callEvent(postParseEvent);
         if (postParseEvent.isCancelled())
@@ -570,7 +652,7 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
         Bukkit.getPluginManager().callEvent(new MessageReceivedEvent(message, components, console));
     }
 
-    private void sendToVisibleAnywhere(RoseMessage message, MessageDirection direction, String format, String discordId) {
+    private void sendToVisibleAnywhere(RoseMessage message, MessageDirection direction, String format, ChannelMessageOptions options) {
         RosePlayer sender = message.getSender();
 
         // If this channel is visible anywhere and has a radius,
@@ -589,7 +671,7 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
 
                 // Send the message if the player is in distance.
                 if (player.getLocation().distance(location) <= this.radius)
-                    this.sendToPlayer(message, new RosePlayer(player), direction, format, discordId);
+                    this.sendToPlayer(message, new RosePlayer(player), direction, format, options);
             }
 
             // Allow spies who are not in the same world to see the message.
@@ -607,13 +689,13 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
             if (sender.isPlayer() && sender.getUUID().equals(player.getUniqueId()))
                 continue;
 
-            this.sendToPlayer(message, new RosePlayer(player), direction, format, discordId);
+            this.sendToPlayer(message, new RosePlayer(player), direction, format, options);
         }
 
         this.sendToSpies(null, message, direction);
     }
 
-    private void sendToChannelMembers(RoseMessage message, MessageDirection direction, String format, String discordId) {
+    private void sendToChannelMembers(RoseMessage message, MessageDirection direction, String format, ChannelMessageOptions options) {
         RosePlayer sender = message.getSender();
 
         // Send the message to all the channel members in the radius.
@@ -630,7 +712,7 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
                     continue;
 
                 if (player.getLocation().distance(location) <= this.radius)
-                    this.sendToPlayer(message, new RosePlayer(player), direction, format, discordId);
+                    this.sendToPlayer(message, new RosePlayer(player), direction, format, options);
             }
 
             // Allow spies who are not in the same world to see the message.
@@ -649,7 +731,7 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
                 if (!this.worlds.contains(player.getWorld().getName()))
                     continue;
 
-                this.sendToPlayer(message, new RosePlayer(player), direction, format, discordId);
+                this.sendToPlayer(message, new RosePlayer(player), direction, format, options);
             }
 
             Predicate<Player> condition = player -> !this.members.contains(player.getUniqueId())
@@ -662,7 +744,7 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
                 if (sender.isPlayer() && sender.getUUID().equals(player.getUniqueId()))
                     continue;
 
-                this.sendToPlayer(message, new RosePlayer(player), direction, format, discordId);
+                this.sendToPlayer(message, new RosePlayer(player), direction, format, options);
             }
 
             Predicate<Player> condition = player -> !this.members.contains(player.getUniqueId());
@@ -671,6 +753,8 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
     }
 
     private void sendToSpies(Predicate<Player> condition, RoseMessage message, MessageDirection direction) {
+        if (this.requiresPrivateLocalOnly())
+            return;
         List<Player> spies = this.getSpies(condition);
         for (Player spy : spies) {
             if (spy == null)
@@ -686,39 +770,200 @@ public class RoseChatChannel extends ConditionalChannel implements Spyable {
             if (message.getSender().getUUID() != null && message.getSender().getUUID().equals(spy.getUniqueId()))
                 continue;
 
-            this.sendToPlayer(message, new RosePlayer(spy), direction, Settings.CHANNEL_SPY_FORMAT.get(), null);
+            this.sendToPlayer(message, new RosePlayer(spy), direction, Settings.CHANNEL_SPY_FORMAT.get(), null, null, true, false);
         }
     }
 
     private void send(ChannelMessageOptions options, RoseMessage message, MessageDirection direction, MessageRules rules) {
+        boolean localOnly = this.requiresPrivateLocalOnly();
+        if (localOnly) {
+            var staff = RoseChat.getInstance().getStaffService();
+            if (staff == null || !supportsPrivateAcceptSignal(direction, options.playerChatOrigin(), options.isJson(),
+                    options.bypassStaffBridge(), options.bypassMessageRules(), staff.classifyChannel(this.getId())))
+                return;
+        }
         if (!options.bypassStaffBridge()
                 && RoseChat.getInstance().getStaffService() != null
                 && !RoseChat.getInstance().getStaffService()
                         .allowChannelDispatch(message, this.getId(), direction))
             return;
 
+        if (direction == MessageDirection.PLAYER_TO_SERVER && options.playerChatOrigin()) {
+            RoseChat.getInstance().observePlayerChat(this, options, message);
+        }
+
         // Use the format provided in the options if found, or use the "chat" format in the channel settings.
         String format = options.format() != null ? options.format() : this.getSettings().getFormats().get("chat");
 
         // Send the message to the console if it should be sent in chat.
-        this.sendToConsole(message, direction, format, options.discordId());
+        if (!localOnly)
+            this.sendToConsole(message, direction, format, options.discordId());
 
         // Send the message to the person who sent it.
-        this.sendToPlayer(message, message.getSender(), direction, format, options.discordId());
+        this.sendToPlayer(message, message.getSender(), direction, format, options.discordId(),
+                this.pendingPrivateChat(options, message, direction), false, options.playerChatOrigin());
 
         // Disable spam filter for further messages.
         rules.ignoreMessageLogging();
 
-        this.publishToOutboundBridge(message, direction, format);
-        this.sendToDiscord(message, direction);
-        this.sendToBungee(message, direction);
+        if (!localOnly) {
+            this.publishToOutboundBridge(message, direction, format);
+            this.sendToDiscord(message, direction);
+            this.sendToBungee(message, direction);
+        }
 
         // Send to all visible anywhere recipients.
         if (this.visibleAnywhere) {
-           this.sendToVisibleAnywhere(message, direction, format, options.discordId());
+           this.sendToVisibleAnywhere(message, direction, format, options);
         } else {
-            this.sendToChannelMembers(message, direction, format, options.discordId());
+            this.sendToChannelMembers(message, direction, format, options);
         }
+    }
+
+    /**
+     * Only a provider opting in on its own private channel instance receives this signal.
+     * This is not a broadcast event, Discord bridge, or evidence of the complete audience.
+     */
+    protected boolean requiresPrivateLocalOnly() {
+        return false;
+    }
+
+    public final boolean forcesPrivateLocalDelivery() {
+        return this.requiresPrivateLocalOnly();
+    }
+
+    public final boolean hasPrivateClassification() {
+        var staff = RoseChat.getInstance().getStaffService();
+        return staff != null && staff.classifyChannel(this.getId()) == ChannelClassification.PRIVATE;
+    }
+
+    protected boolean observesAcceptedPrivateChat() {
+        return false;
+    }
+
+    /**
+     * Called at most once, after the sender's local echo passes delivery and parse cancellation.
+     * Runs on the chat worker. Do not block or access main-thread-only server APIs.
+     */
+    protected void onAcceptedPrivateChat(AcceptedPrivateChat message) {
+        // Opt-in providers only.
+    }
+
+    /**
+     * Capture private routing on the chat worker immediately before sender rendering.
+     * Return null if the provider cannot safely prepare the complete routing snapshot.
+     * A prepared action is invoked only after the sender echo survives both parse events.
+     */
+    protected java.util.function.Supplier<Runnable> capturePrivateChatAdmission(AcceptedPrivateChat message) {
+        return () -> this.prepareAcceptedPrivateChat(message);
+    }
+
+    /**
+     * Same private acceptance gate, additionally supplying the exact sender echo's visible text.
+     * No hover, click action, serialized JSON or non-sender render is passed to the provider.
+     */
+    protected Supplier<Consumer<String>> captureRenderedPrivateChatAdmission(AcceptedPrivateChat message) {
+        var previous = this.capturePrivateChatAdmission(message);
+        return previous == null ? null : () -> {
+            var prepared = previous.get();
+            return prepared == null ? null : ignored -> prepared.run();
+        };
+    }
+
+    protected Runnable prepareAcceptedPrivateChat(AcceptedPrivateChat message) {
+        return () -> this.onAcceptedPrivateChat(message);
+    }
+
+    public record AcceptedPrivateChat(UUID messageId, UUID senderId, String text) {
+        @Override
+        public String toString() {
+            return "AcceptedPrivateChat([redacted])";
+        }
+    }
+
+    private record PendingPrivateChat(AcceptedPrivateChat message, Supplier<Consumer<String>> preparation) {}
+
+    static boolean supportsPrivateAcceptSignal(MessageDirection direction, boolean playerOrigin,
+                                                boolean json, boolean staffBypass, boolean rulesBypass,
+                                                ChannelClassification classification) {
+        return direction == MessageDirection.PLAYER_TO_SERVER && playerOrigin && !json
+                && !staffBypass && !rulesBypass && classification == ChannelClassification.PRIVATE;
+    }
+
+    private PendingPrivateChat pendingPrivateChat(ChannelMessageOptions options, RoseMessage message,
+                                                   MessageDirection direction) {
+        try {
+            var staff = RoseChat.getInstance().getStaffService();
+            if (!this.observesAcceptedPrivateChat() || !message.getSender().isPlayer() || staff == null
+                    || !supportsPrivateAcceptSignal(direction, options.playerChatOrigin(), options.isJson(),
+                            options.bypassStaffBridge(), options.bypassMessageRules(), staff.classifyChannel(this.getId())))
+                return null;
+            UUID eventId = message.getUUID();
+            UUID senderId = message.getSender().getUUID();
+            String text = message.getPlayerInput();
+            if (eventId == null || senderId == null || text == null || text.isBlank())
+                return null;
+            var accepted = new AcceptedPrivateChat(eventId, senderId, text);
+            var preparation = this.captureRenderedPrivateChatAdmission(accepted);
+            return preparation == null ? null : new PendingPrivateChat(accepted, preparation);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static String canonicalRender(MessageContents contents) {
+        try {
+            return contents.build(ChatComposer.json());
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private Consumer<String> preparePrivateChat(PendingPrivateChat pending) {
+        if (pending == null) return null;
+        try {
+            var staff = RoseChat.getInstance().getStaffService();
+            return staff != null && staff.classifyChannel(this.getId()) == ChannelClassification.PRIVATE
+                    ? pending.preparation().get() : null;
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private void notifyPrivateChatAccepted(Consumer<String> action, MessageContents visibleEcho) {
+        try {
+            var staff = RoseChat.getInstance().getStaffService();
+            if (staff != null && staff.classifyChannel(this.getId()) == ChannelClassification.PRIVATE) {
+                String line = visibleEcho.build(ChatComposer.plain());
+                if (line != null && !line.isBlank())
+                    action.accept(line);
+            }
+        } catch (RuntimeException ignored) {
+            // A private integration cannot interrupt Minecraft chat or log its content.
+        }
+    }
+
+    private void sendDiscordAfterPreflight(ChannelMessageOptions options) {
+        RoseChat plugin = RoseChat.getInstance();
+        RoseMessage message = options.wrapper();
+        var staff = plugin.getStaffService();
+        if (options.bypassStaffBridge() || staff == null) {
+            this.send(options, message, MessageDirection.DISCORD_TO_MINECRAFT, new MessageRules());
+            return;
+        }
+        String input = message.getPlayerInput() == null ? options.message() : message.getPlayerInput();
+        long revision = staff.moderationRevision();
+        staff.allowDiscordPreflight(message.getSender(), this.getId(), input).thenAccept(allowed -> {
+            if (!allowed || !plugin.isEnabled())
+                return;
+            // Recipient enumeration and console events belong to the server thread.
+            // Per-recipient parsing retains its existing internal worker dispatch.
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                if (plugin.isEnabled() && plugin.getStaffService() == staff
+                        && staff.moderationRevision() == revision)
+                    this.send(options, message, MessageDirection.DISCORD_TO_MINECRAFT, new MessageRules());
+            });
+        });
     }
 
     private boolean passesStaffPreflight(ChannelMessageOptions options, RoseMessage message) {

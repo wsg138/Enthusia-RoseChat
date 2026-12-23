@@ -7,6 +7,7 @@ import dev.rosewood.rosechat.chat.channel.Channel;
 import dev.rosewood.rosechat.chat.channel.ChannelMessageOptions;
 import dev.rosewood.rosechat.chat.filter.Filter;
 import dev.rosewood.rosechat.config.Settings;
+import dev.rosewood.rosechat.hook.channel.rosechat.RoseChatChannel;
 import dev.rosewood.rosechat.message.MessageUtils;
 import dev.rosewood.rosechat.message.RosePlayer;
 import dev.rosewood.rosegarden.utils.NMSUtil;
@@ -81,7 +82,16 @@ public class ChatListener implements Listener {
             }
         }
 
-        for (Channel channel : this.api.getChannels()) {
+        Channel selected = data.getActiveChannel();
+        if (selected == null)
+            selected = data.getCurrentChannel();
+        boolean localOnly = selected instanceof RoseChatChannel rose && rose.forcesPrivateLocalDelivery();
+        if (localOnly && !((RoseChatChannel) selected).hasPrivateClassification()) {
+            player.sendLocaleMessage("no-permission");
+            return;
+        }
+
+        for (Channel channel : localOnly ? java.util.List.<Channel>of() : this.api.getChannels()) {
             if (channel.getSettings().getShoutCommands().isEmpty())
                 continue;
 
@@ -100,6 +110,7 @@ public class ChatListener implements Listener {
                 ChannelMessageOptions options = new ChannelMessageOptions.Builder()
                         .sender(player)
                         .message(message.substring(command.length()).trim())
+                        .playerChatOrigin(true)
                         .format(format)
                         .sendToDiscord(true)
                         .build();
@@ -111,9 +122,7 @@ public class ChatListener implements Listener {
             }
         }
 
-        Channel channel = data.getActiveChannel();
-        if (channel == null)
-            channel = data.getCurrentChannel();
+        Channel channel = selected;
 
         if (channel == null) {
             channel = player.findChannel();
@@ -132,6 +141,7 @@ public class ChatListener implements Listener {
         ChannelMessageOptions options = new ChannelMessageOptions.Builder()
                 .sender(player)
                 .message(message)
+                .playerChatOrigin(true)
                 .build();
         this.send(channel, options);
         if (Settings.UPDATE_DISPLAY_NAMES.get())
